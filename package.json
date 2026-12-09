@@ -1,6 +1,6 @@
 {
   "name": "@zseven-w/dsh-browser",
-  "version": "0.1.0-rc.1",
+  "version": "0.2.0-rc.1",
   "description": "Headless-first managed Browser Use for DeepSeek Harness with isolated sessions, semantic refs, deterministic safety checks, and bounded evidence",
   "license": "MIT",
   "repository": {

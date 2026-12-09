@@ -13,7 +13,12 @@ function fakeDriver() {
     kind: 'browser',
     contractVersion: BROWSER_DRIVER_CONTRACT_VERSION,
     async start(ownerId) {
-      return { ownerId, state: 'running', headless: true, browser: { channel: 'chrome', version: 'fixture' }, page, isolation: 'ephemeral-user-data', navigationPolicy: { mode: 'allowlist', allowedOrigins: [] } }
+      return {
+        ownerId, state: 'running', headless: true,
+        device: { name: 'desktop', orientation: 'portrait', viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, isMobile: false, hasTouch: false },
+        browser: { channel: 'chrome', version: 'fixture' }, page,
+        isolation: 'ephemeral-user-data', navigationPolicy: { mode: 'allowlist', allowedOrigins: [] },
+      }
     },
     async observe(ownerId) {
       return { ownerId, epoch: 1, fingerprint: 'fp', expiresAt: '2026-08-24T00:00:00.000Z', page: { ...page, viewport: { width: 1280, height: 800 } }, scope: null, nodes: [], truncated: false, limits: { maxNodes: 60, maxBytes: 49152 } }

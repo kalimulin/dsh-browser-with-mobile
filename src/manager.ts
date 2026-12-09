@@ -6,6 +6,14 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, type BrowserContext, type CDPSession, type ElementHandle, type Page } from 'playwright-core'
 import { discoverInstalledBrowser, type BrowserExecutable } from './browser-discovery.js'
+import {
+  DeviceProfileIssue,
+  buildDeviceCatalog,
+  resolveDevice,
+  type DeviceCatalog,
+  type DeviceProfileInput,
+  type ResolvedDevice,
+} from './device-profiles.js'
 import type {
   BrowserAction,
   BrowserActionReceipt,
@@ -25,6 +33,7 @@ import type {
   BrowserVisualMark,
   BrowserVisualObserveRequest,
   BrowserVisualOmission,
+  DeviceOrientation,
   TargetChangedSnapshot,
   ZSevenBrowserDriver,
 } from './driver-contract.js'
@@ -88,6 +97,16 @@ export interface BrowserManagerOptions {
   actionTimeoutMs?: number
   /** Operator-owned exact http(s) origins. Undefined means unrestricted; [] denies all web navigation. */
   allowedOrigins?: readonly string[]
+  /**
+   * v10: operator-declared Device Profiles, layered over the built-in catalog
+   * by name. Validated in the constructor, so a malformed profile refuses to
+   * mount the driver instead of producing a misidentified session.
+   */
+  deviceProfiles?: Record<string, DeviceProfileInput>
+  /** v10: Device Profile used when a session names none. Defaults to the built-in `desktop`. */
+  defaultDevice?: string
+  /** v10: orientation used when a session names none. Defaults to `portrait`. */
+  defaultOrientation?: DeviceOrientation
   /** Maximum visual capture size in pixels (width x height). Defaults to 4096^2. */
   maxCapturePixels?: number
   /** Maximum visual capture size in PNG bytes. Defaults to 16 MiB. */
@@ -148,6 +167,13 @@ interface ManagedSession {
   executable: BrowserExecutable
   userDataDir: string
   headless: boolean
+  /**
+   * v10: the emulated identity this session was started under, resolved once
+   * from the operator catalog. A session's device never changes mid-run: a
+   * different device is a different session, which is why a cross-device run
+   * is a sequence of start/stop cycles.
+   */
+  device: ResolvedDevice
   secret: Buffer
   epoch: number
   observation: ObservationRecord | undefined
@@ -320,6 +346,23 @@ async function pageSummary(page: Page): Promise<{ url: string; title: string }> 
   return { url, title }
 }
 
+/**
+ * Translate a resolved device identity into the persistent-context options
+ * that apply it. Only the fields the identity actually defines are passed, so
+ * the built-in desktop profile keeps Chromium's own user agent instead of
+ * being pinned to a string that would age with every browser update.
+ */
+function deviceLaunchOptions(device: ResolvedDevice): PersistentContextOptions {
+  return {
+    viewport: { ...device.viewport },
+    deviceScaleFactor: device.deviceScaleFactor,
+    isMobile: device.isMobile,
+    hasTouch: device.hasTouch,
+    ...(device.screen === undefined ? {} : { screen: { ...device.screen } }),
+    ...(device.userAgent === undefined ? {} : { userAgent: device.userAgent }),
+  }
+}
+
 async function waitForAbortable<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
@@ -356,6 +399,9 @@ export class BrowserManager implements ZSevenBrowserDriver {
   readonly #idleTimeoutMs: number
   readonly #actionTimeoutMs: number
   readonly #allowedOrigins: ReadonlySet<string> | undefined
+  readonly #deviceCatalog: DeviceCatalog
+  readonly #defaultDevice: string | undefined
+  readonly #defaultOrientation: DeviceOrientation | undefined
   readonly #maxCapturePixels: number
   readonly #maxCaptureBytes: number
   readonly #now: () => number
@@ -372,12 +418,49 @@ export class BrowserManager implements ZSevenBrowserDriver {
     this.#allowedOrigins = options.allowedOrigins === undefined
       ? undefined
       : new Set(options.allowedOrigins.map(normalizePolicyOrigin))
+    // v10: the operator catalog is built (and therefore validated) here, so a
+    // broken profile fails the mount instead of surfacing mid-session as a
+    // browser that merely looks wrong.
+    this.#deviceCatalog = buildDeviceCatalog(options.deviceProfiles)
+    if (options.defaultDevice !== undefined && !this.#deviceCatalog.has(options.defaultDevice)) {
+      throw new Error(
+        `defaultDevice "${options.defaultDevice}" is not in the device catalog `
+        + `(available profiles: ${[...this.#deviceCatalog.keys()].sort((left, right) => left.localeCompare(right)).join(', ')})`,
+      )
+    }
+    if (options.defaultOrientation !== undefined && options.defaultOrientation !== 'portrait' && options.defaultOrientation !== 'landscape') {
+      throw new Error('defaultOrientation must be "portrait" or "landscape"')
+    }
+    this.#defaultDevice = options.defaultDevice
+    this.#defaultOrientation = options.defaultOrientation
     this.#maxCapturePixels = clampInt(options.maxCapturePixels, DEFAULT_MAX_CAPTURE_PIXELS, 1, 512 * 1024 * 1024)
     this.#maxCaptureBytes = clampInt(options.maxCaptureBytes, DEFAULT_MAX_CAPTURE_BYTES, 1, 512 * 1024 * 1024)
     this.#now = options.now ?? Date.now
     this.#discoverBrowser = options.discoverBrowser ?? (() => discoverInstalledBrowser())
     this.#launch = options.launchPersistentContext
       ?? ((userDataDir, launchOptions) => chromium.launchPersistentContext(userDataDir, launchOptions))
+  }
+
+  /**
+   * v10: resolve the session's emulated identity from the operator catalog.
+   * A refusal is a fail-closed DriverIssue (DEVICE_UNKNOWN with the available
+   * names, ORIENTATION_INVALID) — never a silent fallback to the desktop
+   * profile, which would make a misnamed mobile run look like a desktop one.
+   */
+  #resolveSessionDevice(options: BrowserSessionStartOptions): ResolvedDevice {
+    try {
+      return resolveDevice(
+        this.#deviceCatalog,
+        { ...(options.device === undefined ? {} : { device: options.device }), ...(options.orientation === undefined ? {} : { orientation: options.orientation }) },
+        {
+          ...(this.#defaultDevice === undefined ? {} : { device: this.#defaultDevice }),
+          ...(this.#defaultOrientation === undefined ? {} : { orientation: this.#defaultOrientation }),
+        },
+      )
+    } catch (error) {
+      if (error instanceof DeviceProfileIssue) throw new DriverIssue(error.code, error.message, error.rejected)
+      throw error
+    }
   }
 
   readonly kind = 'browser' as const
@@ -407,6 +490,10 @@ export class BrowserManager implements ZSevenBrowserDriver {
     let context: BrowserContext | undefined
     let managedSession: ManagedSession | undefined
     try {
+      // v10: the emulated identity is resolved before anything is launched, so
+      // an unknown device or orientation refuses without creating a profile
+      // directory or a browser process.
+      const device = this.#resolveSessionDevice(options)
       const executable = await waitForAbortable(this.#discoverBrowser(), operationSignal, () => {})
       if (this.#disposed || operationSignal.aborted) throw new DriverIssue('DRIVER_DISPOSED', 'browser driver was disposed while the session was starting', true)
       await mkdir(this.#rootDir, { recursive: true })
@@ -414,8 +501,10 @@ export class BrowserManager implements ZSevenBrowserDriver {
       const launchPromise = this.#launch(userDataDir, {
         executablePath: executable.path,
         headless,
-        viewport: { width: 1280, height: 800 },
         acceptDownloads: false,
+        // v10: the device identity replaces the old fixed 1280x800 viewport.
+        // The built-in `desktop` profile yields exactly that old geometry.
+        ...deviceLaunchOptions(device),
         args: [
           '--disable-background-networking',
           '--disable-component-update',
@@ -450,6 +539,7 @@ export class BrowserManager implements ZSevenBrowserDriver {
         executable,
         userDataDir,
         headless,
+        device,
         secret: randomBytes(32),
         epoch: 0,
         observation: undefined,
@@ -550,6 +640,14 @@ export class BrowserManager implements ZSevenBrowserDriver {
         ownerId: owner,
         state: 'running',
         headless,
+        device: {
+          name: device.name,
+          orientation: device.orientation,
+          viewport: { ...device.viewport },
+          deviceScaleFactor: device.deviceScaleFactor,
+          isMobile: device.isMobile,
+          hasTouch: device.hasTouch,
+        },
         browser: {
           channel: executable.channel,
           version: compact(context.browser()?.version() ?? 'unknown', 100),
@@ -1059,8 +1157,8 @@ export class BrowserManager implements ZSevenBrowserDriver {
       let after: TargetChangedSnapshot | undefined
 
       try {
-        if (!action || !['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover'].includes(action.kind)) {
-          throw new DriverIssue('ACTION_INVALID', 'action kind must be click, fill, press, navigate, scroll, select, or hover', true)
+        if (!action || !['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover', 'tap'].includes(action.kind)) {
+          throw new DriverIssue('ACTION_INVALID', 'action kind must be click, fill, press, navigate, scroll, select, hover, or tap', true)
         }
         if (action.kind === 'navigate') {
           const decision = classifyActionRisk(action)
@@ -1149,6 +1247,17 @@ export class BrowserManager implements ZSevenBrowserDriver {
               }
               const decision = classifyActionRisk(action, resolved.target)
               if (!decision.allowed) throw new DriverIssue(decision.code, decision.reason, true)
+              // A touch action on a profile without touch support must refuse,
+              // not degrade: a tap silently becoming a click would report a
+              // confirmation for input the page never received.
+              if (action.kind === 'tap' && !active.device.hasTouch) {
+                throw new DriverIssue(
+                  'TAP_UNAVAILABLE',
+                  `tap needs a Device Profile with touch support, and "${active.device.name}" declares hasTouch: false; `
+                  + 'start a session with a touch-enabled profile and observe again',
+                  true,
+                )
+              }
               if (action.kind === 'click' && resolved.target.href !== undefined && !this.#originAllowed(resolved.target.href)) {
                 this.#scheduleClose(active)
                 throw new DriverIssue('ORIGIN_POLICY_VIOLATION', 'link target origin is outside the operator-owned allowlist', true)
@@ -1251,10 +1360,16 @@ export class BrowserManager implements ZSevenBrowserDriver {
                     verification = { kind: 'option-match', detail: 'the native select did not retain the chosen option' }
                   }
                 }
-              } else {
+              } else if (action.kind === 'hover') {
                 dispatched = true
                 await this.#abortClosesSession(active, signal, resolved.handle.hover({ timeout: this.#actionTimeoutMs }))
                 verification = { kind: 'browser-dispatch', detail: 'Playwright completed hover on the same bound backend node used for risk and hit-test; the pointer stays over the element' }
+                status = 'confirmed'
+              } else {
+                // v10: real touch input, not a synthesized mouse click.
+                dispatched = true
+                await this.#abortClosesSession(active, signal, resolved.handle.tap({ timeout: this.#actionTimeoutMs }))
+                verification = { kind: 'browser-dispatch', detail: 'Playwright completed tap (touch input) on the same bound backend node used for risk and hit-test' }
                 status = 'confirmed'
               }
             }

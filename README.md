@@ -6,14 +6,14 @@
 </p>
 
 <p align="center">
-  <sub>Package: <code>@zseven-w/dsh-browser</code> &middot; Version: <code>0.1.0-rc.1</code> &middot; Prerelease</sub>
+  <sub>Package: <code>@zseven-w/dsh-browser</code> &middot; Version: <code>0.2.0-rc.1</code> &middot; Prerelease</sub>
 </p>
 
 <p align="center">
   <a href="./README.md"><b>English</b></a> &middot; <a href="./README.zh.md">简体中文</a>
 </p>
 
-Each Agent gets its own temporary Chrome/Edge/Chromium user-data directory, short-lived semantic references, deterministic high-risk rejection, and bounded evidence. Install it with `npm install @zseven-w/dsh-browser`; this is a prerelease, so the contract (v9) can still change between rc versions.
+Each Agent gets its own temporary Chrome/Edge/Chromium user-data directory, short-lived semantic references, deterministic high-risk rejection, and bounded evidence. Install it with `npm install @zseven-w/dsh-browser`; this is a prerelease, so the contract (v10) can still change between rc versions.
 
 [Quick start](#quick-start) · [Tools](#tools) · [Safety](#safety-and-evidence-boundaries) · [Development](#develop-locally) · [Documentation](#documentation)
 
@@ -61,7 +61,8 @@ Set an operator-owned [navigation allowlist](#operator-navigation-policy) before
 | --- | --- |
 | `browser_session_start` | Discover installed Chrome/Edge/Chromium and start one isolated context. |
 | `browser_observe` | Return a bounded semantic view — whole-page, or scoped to one element's subtree via `within` — with opaque epoch/fingerprint/expiry-bound refs. |
-| `browser_act` | `click`, `fill`, `press`, `navigate`, `scroll`, `select`, or `hover` after live re-resolution and target checks. |
+| `browser_act` | `click`, `fill`, `press`, `navigate`, `scroll`, `select`, `hover`, or `tap` after live re-resolution and target checks. |
+| `browser_visual` | Capture a bounded PNG for the latest observation and return its path, digest, pixel size, quality classification, and node box geometry. |
 | `browser_evidence` | Return bounded, redacted console and network metadata. |
 | `browser_session_stop` | Close the context and delete its exact temporary profile directory. |
 
@@ -72,7 +73,7 @@ Every `browser_act` result is a receipt with one of four states:
 - `rejected`: policy, stale-ref, semantic-change, expiry, or hit-test checks stopped dispatch.
 - `failed`: the browser could not dispatch the action.
 
-`scroll` reaches off-viewport controls (by ref, centering the target) or pages the viewport (`direction` + optional `amount`); `select` chooses a native `<select>` option by accessible label first and exact value second, failing rather than guessing; `hover` holds the pointer over an element so a later observe sees hover-revealed content. Any dispatched action — including `scroll` — invalidates the observation, so observe again after acting.
+`scroll` reaches off-viewport controls (by ref, centering the target) or pages the viewport (`direction` + optional `amount`); `select` chooses a native `<select>` option by accessible label first and exact value second, failing rather than guessing; `hover` holds the pointer over an element so a later observe sees hover-revealed content; `tap` dispatches real touch input on a touch-enabled [device profile](#mobile-device-profiles-v10). Any dispatched action — including `scroll` — invalidates the observation, so observe again after acting.
 
 ## Scoped observation (v8)
 
@@ -102,6 +103,43 @@ The other survivor is the scope root: when the observation a dispatched action c
 - The probe did not run to completion — `over-budget` (node or time cap), `cdp-unavailable` (session creation failed), `root-unresolved` (the within handle could not be mapped to a CDP backend node), or `error` → `verified: false` with that `reason`, plus truncation reason `shadow-coverage-unverified`. A skipped, failed, or over-budget probe is reported as its own reason — never treated as verified.
 - The probe completed and found none → `verified: true`. Only then may a consumer read `truncated: false` as "every semantic node of the subtree is in the projection": with `verifyCoverage`, `coverage.verified:true` means no closed shadow root exists in the observed subtree; the projection is of observable semantic nodes (light tree + open roots + flattened slots + tracked closed roots: none — closed roots are never pierced, only detected).
 - Without `verifyCoverage` the observation carries `coverage: { verified: false, reason: 'skipped', closedShadowRoots: 0, probedNodes: 0 }` and NO extra truncation reason: ordinary polls are unchanged in cost and in `truncated` semantics. Use `verifyCoverage` only on the terminal absence-proof path, never on settle polls.
+
+## Mobile device profiles (v10)
+
+A session can run an emulated mobile identity instead of the desktop one. The identity is a **device profile**: viewport, device pixel ratio, user agent, `isMobile`, `hasTouch`, plus the portrait/landscape pairing. Profiles belong to the operator; an Agent only names one.
+
+```yaml
+- id: dsh-browser
+  name: '@zseven-w/dsh-browser'
+  config:
+    allowedOrigins:
+      - https://staging.example.com
+    defaultDevice: Pixel 7          # optional; otherwise the built-in desktop
+    defaultOrientation: portrait    # optional
+    devices:                        # optional; replaces or extends the built-in catalog by name
+      Pixel 7:
+        viewport: { width: 412, height: 915 }
+        deviceScaleFactor: 2.625
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36'
+        isMobile: true
+        hasTouch: true
+      QA tablet:
+        viewport: { width: 834, height: 1112 }
+        deviceScaleFactor: 2
+        userAgent: 'Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1'
+        isMobile: true
+        hasTouch: true
+```
+
+The built-in catalog is the unchanged `desktop` identity (1280×800, no user-agent override, no mobile flags) plus five real registry devices spanning the usual widths — `Galaxy S9+` (320), `Galaxy S24` (360), `iPhone 13 Mini` (375), `Pixel 7` (412), `iPad Mini` (768). Their names are pinned to the installed `playwright-core` registry by the test suite, so a Playwright upgrade that renames or drops a device fails loudly instead of silently changing what a profile means. An operator entry with a built-in name replaces it; a new name extends the catalog. Configuration is validated before the plugin mounts: an unknown field, a broken profile, or a `defaultDevice` that is not in the catalog refuses the load.
+
+A session runs ONE device: `browser_session_start` takes `device` (a catalog name) and `orientation` (`portrait`, the default, or `landscape`). An unknown device refuses the start with `DEVICE_UNKNOWN` and lists the available profiles — never a silent fallback to desktop. To cover three devices, run three start/stop cycles; each gets its own temporary profile directory, so no cookie or storage state leaks between "devices".
+
+`tap` is real touch input for a profile with `hasTouch`, so a UI listening for `touchstart` or `pointerdown` receives what a finger sends instead of a synthesized mouse click. On a profile without touch support `tap` refuses with `TAP_UNAVAILABLE` and dispatches nothing. Swipe and pinch are not implemented.
+
+`browser_visual` exposes the driver's `visualObserve` capture for layout review: it returns the absolute PNG path, sha256 and byte length, pixel size and scale factors, a quality classification (`usable`, `transparent`, `mostly-transparent`, `near-black`, `near-white`, `near-uniform`), and the pixel geometry of the observed nodes — geometry, not a drawn overlay. The image never rides the tool result (a plugin tool returns text), so open the reported file with your image reader. A profile with a pixel ratio above 1 renders more PNG pixels per CSS pixel; the capture budgets still apply. The file lives inside the session's temporary profile and is deleted on stop.
+
+Two honesty boundaries. Emulation is not a real device: it reproduces the viewport, ratio, touch and user-agent branches of a page and proves nothing about a physical phone's rendering, and the iOS profiles run on Chromium — they do not reproduce Safari's engine. Landscape is a session property — the registry's own landscape dimensions when the device has them, swapped portrait dimensions otherwise — not a mid-session rotation.
 
 ## Operator navigation policy
 
@@ -152,12 +190,12 @@ Use the [quick-start local link](#quick-start) to load the built checkout into D
 ```ts
 import {
   BROWSER_DRIVER_SERVICE, // "zsevenBrowserDriver"
-  BROWSER_DRIVER_CONTRACT_VERSION, // 9
+  BROWSER_DRIVER_CONTRACT_VERSION, // 10
   type ZSevenBrowserDriver,
 } from '@zseven-w/dsh-browser/driver'
 ```
 
-The service advertises `kind: "browser"` and `contractVersion: 9` (v9: every node carries `parentRef` — its nearest emitted composed ancestor; a scoped `scope` carries a fresh `rootRef` that keeps binding a gate-excluded root; `observe({ anchorLastAction: true })` returns the last acted element's identity anchor or rejects `ANCHOR_UNAVAILABLE`; a dispatched action retains the consumed scoped observation's scope root, so `observe({ within: scope.rootRef })` or `within: 'last-scope'` keeps re-scoping to that root until the next observe and refuses `SCOPE_UNAVAILABLE` once the retention is gone; the walk follows flattened slot assignment and marks `slot-unresolved` when assignment cannot be resolved; observations report `hiddenMatches`/`hiddenMatchesPartial`; Phase C adds `observe({ verifyCoverage: true })`, a bounded CDP closed-shadow-root probe whose per-observation `coverage` evidence is the only basis for reading `truncated:false` as a complete projection. v8: `observe` accepts an optional `within` ref that scopes the projection to one element's subtree with subtree-relative budgets, and every observation reports its `scope`; v7 added the `bindable` node flag, and every node carries `nameSource` — `label` for authored names, `content` for descendant-text aggregation — whose content-named container roles have `name` excluded from the `within`/retained scope-root identity check, reporting a changed aggregated name informationally as `scope.nameChanged` — see `BrowserSemanticNode`). Its `visualObserve` method captures a bounded PNG plus Set-of-Mark labels for the latest observation; it returns pixels and boxes only — no understanding, OCR, or diffing. Consumers should obtain it with Cordis injection (`ctx.inject([BROWSER_DRIVER_SERVICE], ...)`) and must not import manager internals or share model refs between Agents. `disposeScope(ownerId)` drains a late start as well as an active session; the plugin invokes it from the structural `agent/disposed` lifecycle hook.
+The service advertises `kind: "browser"` and `contractVersion: 10` (v10: a session may name an operator-declared device profile and an orientation, `BrowserSessionInfo.device` reports the identity that was applied, and `tap` joined the action kinds — all other v9 guarantees are unchanged. v9: every node carries `parentRef` — its nearest emitted composed ancestor; a scoped `scope` carries a fresh `rootRef` that keeps binding a gate-excluded root; `observe({ anchorLastAction: true })` returns the last acted element's identity anchor or rejects `ANCHOR_UNAVAILABLE`; a dispatched action retains the consumed scoped observation's scope root, so `observe({ within: scope.rootRef })` or `within: 'last-scope'` keeps re-scoping to that root until the next observe and refuses `SCOPE_UNAVAILABLE` once the retention is gone; the walk follows flattened slot assignment and marks `slot-unresolved` when assignment cannot be resolved; observations report `hiddenMatches`/`hiddenMatchesPartial`; Phase C adds `observe({ verifyCoverage: true })`, a bounded CDP closed-shadow-root probe whose per-observation `coverage` evidence is the only basis for reading `truncated:false` as a complete projection. v8: `observe` accepts an optional `within` ref that scopes the projection to one element's subtree with subtree-relative budgets, and every observation reports its `scope`; v7 added the `bindable` node flag, and every node carries `nameSource` — `label` for authored names, `content` for descendant-text aggregation — whose content-named container roles have `name` excluded from the `within`/retained scope-root identity check, reporting a changed aggregated name informationally as `scope.nameChanged` — see `BrowserSemanticNode`). Its `visualObserve` method captures a bounded PNG plus Set-of-Mark labels for the latest observation; it returns pixels and boxes only — no understanding, OCR, or diffing. Consumers should obtain it with Cordis injection (`ctx.inject([BROWSER_DRIVER_SERVICE], ...)`) and must not import manager internals or share model refs between Agents. `disposeScope(ownerId)` drains a late start as well as an active session; the plugin invokes it from the structural `agent/disposed` lifecycle hook.
 
 ## Verified scope and current limitations
 
@@ -167,7 +205,8 @@ Initial limitations are intentional and should not be read as claims:
 
 - Chromium-family browsers only; Firefox and WebKit are not implemented.
 - Main-document semantic DOM projection. Any `<iframe>`/`<frame>` content — same-origin included — is out of scope for now: the observation sets `truncated` with reason `iframe-not-traversed`. Content a closed shadow root renders — including elements assigned to a slot inside one — is never pierced, only detected: with `verifyCoverage` the bounded CDP probe marks such roots with `closed-shadow-root` (see the Verified boundaries section); without it the projection covers observable semantic nodes only and makes no closed-root claim.
-- `visualObserve` performs capture only (pixels + Set-of-Mark labels); visual understanding is delegated to the DSH harness vision model.
+- `visualObserve` and `browser_visual` perform capture only (pixels, quality metrics, Set-of-Mark geometry); visual understanding is delegated to the DSH harness vision model.
+- Mobile support is emulation: real devices, native applications, and device clouds are out of scope, iOS profiles run on Chromium, and swipe/pinch gestures are not implemented.
 - The driver never attaches to an existing browser profile, browser extension, or signed-in tab. Login state can only be pre-loaded through the explicitly authorized `storageState` option (see the navigation-policy section); injected cookies are host-scoped and reach every port/scheme of their host.
 - Headless mode is the accepted path; the available headful option has not received the same integration coverage.
 - Risk matching is a deterministic deny layer, not a complete user-approval system. Higher-level QA workflows still need their own authorization policy.
@@ -176,7 +215,7 @@ Initial limitations are intentional and should not be read as claims:
 
 - [简体中文](README.zh.md) — Chinese edition of this guide.
 - [Driver contract](#exported-driver-contract) and [TypeScript definitions](src/driver-contract.ts) — integration surface for orchestration consumers.
-- [Scoped observation](#scoped-observation-v8), [identity and ancestry](#identity-and-ancestry-v9), and [coverage boundaries](#verified-boundaries-v9-phase-c) — reference lifetime and absence-proof semantics.
+- [Scoped observation](#scoped-observation-v8), [identity and ancestry](#identity-and-ancestry-v9), [coverage boundaries](#verified-boundaries-v9-phase-c), and [mobile device profiles](#mobile-device-profiles-v10) — reference lifetime, absence-proof, and device-identity semantics.
 - [Verified scope and current limitations](#verified-scope-and-current-limitations) — what the integration gates cover and what they do not claim.
 - [Third-party notices](THIRD_PARTY_NOTICES.md).
 

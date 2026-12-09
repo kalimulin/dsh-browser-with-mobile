@@ -1,10 +1,18 @@
 /** Public driver contract consumed by dsh-qa and other orchestration plugins. */
 
 export const BROWSER_DRIVER_SERVICE = 'zsevenBrowserDriver' as const
-export const BROWSER_DRIVER_CONTRACT_VERSION = 9 as const
+/**
+ * v10 adds emulated mobile testing on top of everything v9 guarantees:
+ * a session may name an operator-declared Device Profile and an orientation
+ * (both optional; the built-in `desktop` profile keeps the old 1280x800
+ * desktop identity), BrowserSessionInfo carries the applied `device`, and
+ * `tap` joins the action kinds. Every v9 field keeps its v9 meaning; the
+ * additions are optional inputs and one new output block.
+ */
+export const BROWSER_DRIVER_CONTRACT_VERSION = 10 as const
 
 export type BrowserActionStatus = 'confirmed' | 'unknown' | 'rejected' | 'failed'
-export type BrowserActKind = 'click' | 'fill' | 'press' | 'navigate' | 'scroll' | 'select' | 'hover'
+export type BrowserActKind = 'click' | 'fill' | 'press' | 'navigate' | 'scroll' | 'select' | 'hover' | 'tap'
 
 /**
  * One cookie in the Playwright storageState JSON format.
@@ -54,11 +62,43 @@ export interface BrowserStorageState {
   }>
 }
 
+/** Session orientation of an emulated Device Profile. */
+export type DeviceOrientation = 'portrait' | 'landscape'
+
+/** The emulated identity a session actually runs under, as the driver applied it. */
+export interface BrowserDeviceInfo {
+  /** Catalog name of the Device Profile (`desktop` when none was named). */
+  name: string
+  orientation: DeviceOrientation
+  /** The effective viewport after the orientation was applied. */
+  viewport: { width: number; height: number }
+  deviceScaleFactor: number
+  isMobile: boolean
+  hasTouch: boolean
+}
+
 export interface BrowserSessionStartOptions {
   /** Initial http(s) URL. Omit to start at about:blank. */
   url?: string
   /** Defaults to true. Headful mode is intended for local diagnosis only. */
   headless?: boolean
+  /**
+   * v10: name of a Device Profile from the operator-owned catalog. The driver
+   * applies that identity (viewport, device scale factor, user agent, touch)
+   * to its managed Chromium context. Omitted: the operator's `defaultDevice`,
+   * otherwise the built-in `desktop` profile (1280x800). An unknown name
+   * REFUSES the start (DEVICE_UNKNOWN, with the available names in the
+   * message) rather than falling back to desktop — a mobile run that silently
+   * became a desktop run would validate nothing.
+   */
+  device?: string
+  /**
+   * v10: portrait or landscape pairing of the selected profile. Omitted: the
+   * operator's `defaultOrientation`, otherwise `portrait`. Landscape uses the
+   * registry's own landscape identity when the device has one, and the
+   * dimension-swapped portrait identity otherwise.
+   */
+  orientation?: DeviceOrientation
   /**
    * Owner-authorized login state to pre-load into the fresh ephemeral
    * profile. The driver validates it at start: localStorage origins must be
@@ -75,6 +115,14 @@ export interface BrowserSessionInfo {
   ownerId: string
   state: 'running'
   headless: boolean
+  /**
+   * v10: the emulated device identity this session runs under. Always present
+   * — a desktop run reports the built-in `desktop` profile — so a consumer can
+   * never mistake an emulated mobile session for a desktop one. The user agent
+   * itself is deliberately not echoed: it is a long operator-owned string the
+   * model has no use for, and the profile name is the stable identity.
+   */
+  device: BrowserDeviceInfo
   browser: {
     channel: 'chrome' | 'edge' | 'chromium' | 'custom'
     version: string
@@ -603,6 +651,17 @@ export type BrowserAction =
    * click on another element) moves the pointer away.
    */
   | { kind: 'hover'; ref: string }
+  /**
+   * v10: dispatch a real touch tap on the element (Playwright `tap`), so a UI
+   * that listens for `touchstart`/`pointerdown` sees the same input a finger
+   * produces instead of a synthesized mouse click. Requires a Device Profile
+   * with `hasTouch`; on a profile without touch support the call REFUSES with
+   * TAP_UNAVAILABLE (never a silent fallback to click), because a tap that
+   * quietly became a click would report a confirmation for input the page
+   * never received. Like every dispatched action it invalidates the current
+   * observation.
+   */
+  | { kind: 'tap'; ref: string }
 
 export interface TargetChangedSnapshot {
   /** Observed role, present only when role is among the changed fields. */
