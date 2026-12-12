@@ -5,6 +5,8 @@ import type {
   BrowserObservation,
   BrowserSessionInfo,
   BrowserSessionStopResult,
+  BrowserVisualCapture,
+  BrowserVisualObserveRequest,
   ZSevenBrowserDriver,
 } from './driver-contract.js'
 
@@ -12,6 +14,7 @@ export const BROWSER_TOOL_NAMES = [
   'browser_session_start',
   'browser_observe',
   'browser_act',
+  'browser_visual',
   'browser_evidence',
   'browser_session_stop',
 ] as const
@@ -39,6 +42,7 @@ export interface BrowserTools {
   browserSessionStart: StructuralToolDefinition
   browserObserve: StructuralToolDefinition
   browserAct: StructuralToolDefinition
+  browserVisual: StructuralToolDefinition
   browserEvidence: StructuralToolDefinition
   browserSessionStop: StructuralToolDefinition
 }
@@ -54,10 +58,19 @@ const closedObject = (properties: Record<string, unknown>, required = Object.key
   required,
 })
 const pageSchema = closedObject({ url: { type: 'string' }, title: { type: 'string' } })
+const deviceInfoSchema = closedObject({
+  name: { type: 'string' },
+  orientation: { type: 'string', enum: ['portrait', 'landscape'] },
+  viewport: closedObject({ width: { type: 'integer' }, height: { type: 'integer' } }),
+  deviceScaleFactor: { type: 'number' },
+  isMobile: { type: 'boolean' },
+  hasTouch: { type: 'boolean' },
+})
 const sessionInfoSchema = closedObject({
   ownerId: { type: 'string' },
   state: { type: 'string', const: 'running' },
   headless: { type: 'boolean' },
+  device: deviceInfoSchema,
   browser: closedObject({
     channel: { type: 'string', enum: ['chrome', 'edge', 'chromium', 'custom'] },
     version: { type: 'string' },
@@ -126,7 +139,7 @@ const observationSchema = closedObject({
 const actionReceiptSchema = closedObject({
   receiptId: { type: 'string' },
   ownerId: { type: 'string' },
-  action: { type: 'string', enum: ['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover'] },
+  action: { type: 'string', enum: ['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover', 'tap'] },
   status: { type: 'string', enum: ['confirmed', 'unknown', 'rejected', 'failed'] },
   startedAt: { type: 'string' },
   completedAt: { type: 'string' },
@@ -189,6 +202,64 @@ const stopSchema = closedObject({
   reason: { type: 'string', enum: ['requested', 'not-running'] },
   forced: { type: 'boolean', const: true },
 }, ['ownerId', 'stopped', 'reason'])
+const frameSchema = closedObject({
+  x: { type: 'number' },
+  y: { type: 'number' },
+  width: { type: 'number' },
+  height: { type: 'number' },
+})
+const visualQualitySchema = closedObject({
+  classification: { type: 'string', enum: ['usable', 'transparent', 'mostly-transparent', 'near-black', 'near-white', 'near-uniform'] },
+  usable: { type: 'boolean' },
+  sampleCount: { type: 'integer' },
+  visibleFraction: { type: 'number' },
+  meanLuminance: { type: 'number' },
+  luminanceVariance: { type: 'number' },
+  luminanceRange: { type: 'number' },
+  darkFraction: { type: 'number' },
+  lightFraction: { type: 'number' },
+  distinctColorBuckets: { type: 'integer' },
+})
+const visualMarkSchema = closedObject({
+  number: { type: 'integer' },
+  ref: { type: 'string' },
+  sourceIndex: { type: 'integer' },
+  nativePixelFrame: frameSchema,
+})
+const visualOmissionSchema = closedObject({
+  ref: { type: 'string' },
+  sourceIndex: { type: 'integer' },
+  reason: { type: 'string' },
+})
+const visualCaptureSchema = closedObject({
+  ownerId: { type: 'string' },
+  epoch: { type: 'integer' },
+  observationFingerprint: { type: 'string' },
+  capturedAt: { type: 'string' },
+  expiresAt: { type: 'string' },
+  page: closedObject({
+    url: { type: 'string' },
+    title: { type: 'string' },
+    viewport: closedObject({ width: { type: 'integer' }, height: { type: 'integer' } }),
+  }),
+  capture: closedObject({
+    artifact: closedObject({
+      format: { type: 'string', const: 'png' },
+      byteLength: { type: 'integer' },
+      sha256: { type: 'string' },
+      path: { type: 'string' },
+    }),
+    pointFrame: frameSchema,
+    pixelWidth: { type: 'integer' },
+    pixelHeight: { type: 'integer' },
+    scaleX: { type: 'number' },
+    scaleY: { type: 'number' },
+    fullPage: { type: 'boolean' },
+    quality: visualQualitySchema,
+  }),
+  marks: { type: 'array', items: visualMarkSchema },
+  omitted: { type: 'array', items: visualOmissionSchema },
+})
 
 const outputFor = (schema: Record<string, unknown>) => ({ schema, render: renderJson })
 
@@ -208,15 +279,17 @@ function tool<TArgs, TResult>(spec: Omit<StructuralToolDefinition, 'execute'> & 
 
 /** Five-tool model surface backed by the exported QA driver service. */
 export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
-  const browserSessionStart = tool<{ url?: string; headless?: boolean }, BrowserSessionInfo>({
+  const browserSessionStart = tool<{ url?: string; headless?: boolean; device?: string; orientation?: 'portrait' | 'landscape' }, BrowserSessionInfo>({
     name: 'browser_session_start',
-    description: 'Start one isolated managed Chrome/Edge/Chromium session for this Agent. The profile is temporary and deleted on stop. Headless defaults to true. This does not attach to an existing personal browser profile.',
+    description: 'Start one isolated managed Chrome/Edge/Chromium session for this Agent. The profile is temporary and deleted on stop. Headless defaults to true. This does not attach to an existing personal browser profile. device names an operator-declared device profile and applies its viewport, pixel ratio, user agent and touch support to the session; the default desktop profile is 1280x800, and an unknown device name refuses instead of silently running desktop. orientation is portrait or landscape for that profile. One session runs one device: to cover several devices, stop and start again with the next name.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         url: { type: 'string', description: 'Optional absolute http(s) URL. Omit for about:blank.' },
         headless: { type: 'boolean', description: 'Run without a visible browser window (default true).' },
+        device: { type: 'string', description: 'Optional device profile name from the operator catalog (for example a mobile device). Omit for the operator default device, which is the built-in desktop profile at 1280x800. Unknown names refuse with the available profile names.' },
+        orientation: { type: 'string', enum: ['portrait', 'landscape'], description: 'Orientation applied to the selected device profile. Defaults to portrait.' },
       },
     },
     output: outputFor(sessionInfoSchema),
@@ -226,6 +299,8 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
       return driver.start(ownerFromExec(exec), {
         ...(args.url === undefined ? {} : { url: args.url }),
         ...(args.headless === undefined ? {} : { headless: args.headless }),
+        ...(args.device === undefined ? {} : { device: args.device }),
+        ...(args.orientation === undefined ? {} : { orientation: args.orientation }),
       }, exec.signal)
     },
     presentCall: () => ({ card: 'generic', title: 'Start managed browser' }),
@@ -259,7 +334,7 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
   })
 
   const browserAct = tool<{
-    action: 'click' | 'fill' | 'press' | 'navigate' | 'scroll' | 'select' | 'hover'
+    action: 'click' | 'fill' | 'press' | 'navigate' | 'scroll' | 'select' | 'hover' | 'tap'
     ref?: string
     text?: string
     key?: string
@@ -269,14 +344,14 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
     option?: string
   }, BrowserActionReceipt>({
     name: 'browser_act',
-    description: 'Perform exactly one browser action. click/fill/press/scroll(ref)/select/hover require a ref from the latest browser_observe; the driver acts on the original observed DOM node and re-verifies its identity (removal or replacement rejects, never a silent click on a lookalike), then hit-tests it (scroll resolves without a hit-test so it can reach off-viewport targets; an off-viewport click rejects TARGET_OFF_VIEWPORT). A TARGET_CHANGED refusal carries `changed` (the identity fields that differ, e.g. [\'name\'] or [\'visible\'] when the target became display:none, [\'detached\'] when it was removed) plus `before`/`after` snapshots for the safe subset (role, name, tag, disabled, visible) — never any value. scroll(direction) pages the viewport without a ref. select fires real input/change events and matches an option by accessible label first and exact value second, failing (not guessing) when ambiguous or missing. Every dispatched action invalidates the observation, so observe again after acting. Deterministic policy rejects destructive, financial, publish/send, credential, file-upload, and download semantics. Every call returns a confirmed/unknown/rejected/failed receipt.',
+    description: 'Perform exactly one browser action. click/fill/press/scroll(ref)/select/hover require a ref from the latest browser_observe; the driver acts on the original observed DOM node and re-verifies its identity (removal or replacement rejects, never a silent click on a lookalike), then hit-tests it (scroll resolves without a hit-test so it can reach off-viewport targets; an off-viewport click rejects TARGET_OFF_VIEWPORT). A TARGET_CHANGED refusal carries `changed` (the identity fields that differ, e.g. [\'name\'] or [\'visible\'] when the target became display:none, [\'detached\'] when it was removed) plus `before`/`after` snapshots for the safe subset (role, name, tag, disabled, visible) — never any value. scroll(direction) pages the viewport without a ref. select fires real input/change events and matches an option by accessible label first and exact value second, failing (not guessing) when ambiguous or missing. Every dispatched action invalidates the observation, so observe again after acting. Deterministic policy rejects destructive, financial, publish/send, credential, file-upload, and download semantics. tap dispatches real touch input on a touch-enabled device profile so a UI listening for touchstart or pointerdown sees finger input, and refuses TAP_UNAVAILABLE on a profile without hasTouch rather than silently clicking. Every call returns a confirmed/unknown/rejected/failed receipt.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover'] },
-        ref: { type: 'string', description: 'Opaque ref required for click, fill, press, scroll(ref), select, and hover.' },
+        action: { type: 'string', enum: ['click', 'fill', 'press', 'navigate', 'scroll', 'select', 'hover', 'tap'] },
+        ref: { type: 'string', description: 'Opaque ref required for click, fill, press, scroll(ref), select, hover, and tap.' },
         text: { type: 'string', description: 'Text required for fill; never echoed in receipts.' },
         key: { type: 'string', description: 'Playwright key name/chord required for press.' },
         url: { type: 'string', description: 'Absolute http(s) URL required for navigate.' },
@@ -293,6 +368,9 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
       if (args.action === 'click') {
         if (args.ref === undefined) throw new Error('browser_act click requires ref')
         action = { kind: 'click', ref: args.ref }
+      } else if (args.action === 'tap') {
+        if (args.ref === undefined) throw new Error('browser_act tap requires ref')
+        action = { kind: 'tap', ref: args.ref }
       } else if (args.action === 'fill') {
         if (args.ref === undefined || args.text === undefined) throw new Error('browser_act fill requires ref and text')
         action = { kind: 'fill', ref: args.ref, text: args.text }
@@ -317,11 +395,44 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
         if (args.ref === undefined) throw new Error('browser_act hover requires ref')
         action = { kind: 'hover', ref: args.ref }
       } else {
-        throw new Error('browser_act action must be click, fill, press, navigate, scroll, select, or hover')
+        throw new Error('browser_act action must be click, fill, press, navigate, scroll, select, hover, or tap')
       }
       return driver.act(ownerFromExec(exec), action, exec.signal)
     },
     presentCall: () => ({ card: 'generic', title: 'Act in managed browser' }),
+  })
+
+  const browserVisual = tool<{ full_page?: boolean; scale?: number; max_marks?: number; fingerprint?: string }, Omit<BrowserVisualCapture, 'png'>>({
+    name: 'browser_visual',
+    description: 'Capture a bounded PNG of the current page so a human or a vision-capable reader can judge what the layout actually looks like, which is the point of mobile device runs. Requires a current observation: no observation, an expired one, a changed URL, or a stale fingerprint rejects instead of capturing something else. The image never rides this result — a plugin tool returns text only — so the result carries the absolute PNG path, its sha256 and byte length, pixel size and scale factors, a quality classification (usable, transparent, mostly-transparent, near-black, near-white, near-uniform), and the pixel geometry of the observed semantic nodes. Those boxes are geometry, not a drawn overlay. Open the file with read_image to view it. The file lives inside the session temporary profile and is deleted when the session stops.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        full_page: { type: 'boolean', description: 'Capture the full document instead of the current viewport (default false).' },
+        scale: { type: 'integer', description: 'Output scale multiplier applied to the captured PNG (1..3, default 1). Note the result reports native pixels: a device profile with a pixel ratio above 1 renders more pixels per CSS pixel.' },
+        max_marks: { type: 'integer', description: 'Maximum semantic node boxes to report (1..200, default 80).' },
+        fingerprint: { type: 'string', description: 'Exact observation fingerprint to capture against. Omit for the latest observation.' },
+      },
+    },
+    output: outputFor(visualCaptureSchema),
+    timeoutMs: 30_000,
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const request: BrowserVisualObserveRequest = {
+        ...(args.full_page === undefined ? {} : { fullPage: args.full_page }),
+        ...(args.scale === undefined ? {} : { scale: args.scale }),
+        ...(args.max_marks === undefined ? {} : { maxMarks: args.max_marks }),
+        ...(args.fingerprint === undefined ? {} : { fingerprint: args.fingerprint }),
+      }
+      const capture = await driver.visualObserve(ownerFromExec(exec), request, exec.signal)
+      // The PNG bytes stay on disk: the model sees text only, and the file is
+      // reachable through the reported path with its own image viewer.
+      const { png, ...rest } = capture
+      void png
+      return rest
+    },
+    presentCall: () => ({ card: 'generic', title: 'Capture page visual' }),
   })
 
   const browserEvidence = tool<{ max_console?: number; max_network?: number }, BrowserEvidence>({
@@ -360,7 +471,7 @@ export function createBrowserTools(driver: ZSevenBrowserDriver): BrowserTools {
     presentCall: () => ({ card: 'generic', title: 'Stop managed browser' }),
   })
 
-  return { browserSessionStart, browserObserve, browserAct, browserEvidence, browserSessionStop }
+  return { browserSessionStart, browserObserve, browserAct, browserVisual, browserEvidence, browserSessionStop }
 }
 
 export function browserToolList(tools: BrowserTools): StructuralToolDefinition[] {
@@ -368,6 +479,7 @@ export function browserToolList(tools: BrowserTools): StructuralToolDefinition[]
     tools.browserSessionStart,
     tools.browserObserve,
     tools.browserAct,
+    tools.browserVisual,
     tools.browserEvidence,
     tools.browserSessionStop,
   ]

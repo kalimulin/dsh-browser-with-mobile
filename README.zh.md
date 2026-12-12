@@ -6,14 +6,14 @@
 </p>
 
 <p align="center">
-  <sub>包名：<code>@zseven-w/dsh-browser</code> &middot; 版本：<code>0.1.0-rc.1</code> &middot; 预发布阶段</sub>
+  <sub>包名：<code>@zseven-w/dsh-browser</code> &middot; 版本：<code>0.2.0-rc.1</code> &middot; 预发布阶段</sub>
 </p>
 
 <p align="center">
   <a href="./README.md">English</a> &middot; <a href="./README.zh.md"><b>简体中文</b></a>
 </p>
 
-每个 Agent 独占一个临时 Chrome / Edge / Chromium 用户目录，并通过短期语义引用、确定性高风险拦截和有界证据进行操作。用 `npm install @zseven-w/dsh-browser` 安装；当前是预发布版本，契约（v9）在 rc 之间仍可能变化。
+每个 Agent 独占一个临时 Chrome / Edge / Chromium 用户目录，并通过短期语义引用、确定性高风险拦截和有界证据进行操作。用 `npm install @zseven-w/dsh-browser` 安装；当前是预发布版本，契约（v10）在 rc 之间仍可能变化。
 
 [快速开始](#快速开始) · [工具](#工具) · [安全边界](#安全与证据边界) · [本地开发](#本地开发) · [文档入口](#文档入口)
 
@@ -61,7 +61,8 @@ dsh web
 | --- | --- |
 | `browser_session_start` | 发现已安装的 Chrome / Edge / Chromium，启动独立 Context。 |
 | `browser_observe` | 返回有界语义视图（整页，或通过 `within` 限定到某个元素的子树），以及绑定 epoch / fingerprint / expiry 的 opaque ref。 |
-| `browser_act` | 实时重新解析并校验目标后执行 `click`、`fill`、`press`、`navigate`、`scroll`、`select` 或 `hover`。 |
+| `browser_act` | 实时重新解析并校验目标后执行 `click`、`fill`、`press`、`navigate`、`scroll`、`select`、`hover` 或 `tap`。 |
+| `browser_visual` | 为最新一次观察捕获有界 PNG，返回路径、摘要、像素尺寸、质量分类与节点框几何。 |
 | `browser_evidence` | 返回有界、脱敏的 Console 和 Network 元数据。 |
 | `browser_session_stop` | 关闭 Context，删除对应的精确临时用户目录。 |
 
@@ -72,7 +73,7 @@ dsh web
 - `rejected`：策略、过期引用、语义变化或 Hit Test 在派发前拒绝动作。
 - `failed`：浏览器没能派发动作。
 
-`scroll` 可滚动到视口外控件（按 ref，将目标居中）或翻页（`direction` + 可选 `amount`）；`select` 先按可访问标签、再按精确 value 选择原生 `<select>` 选项，无法匹配时直接失败而非猜测；`hover` 将指针停留在元素上，便于后续观察看到悬停才显示的内容。任何已派发的动作（包括 `scroll`）都会使观察失效，因此每次动作后都要重新观察。
+`scroll` 可滚动到视口外控件（按 ref，将目标居中）或翻页（`direction` + 可选 `amount`）；`select` 先按可访问标签、再按精确 value 选择原生 `<select>` 选项，无法匹配时直接失败而非猜测；`hover` 将指针停留在元素上，便于后续观察看到悬停才显示的内容；`tap` 在支持触摸的[设备档案](#移动设备档案v10)上派发真实触摸输入。任何已派发的动作（包括 `scroll`）都会使观察失效，因此每次动作后都要重新观察。
 
 ## 限定范围观察（v8）
 
@@ -102,6 +103,43 @@ dsh web
 - 探针未能完整跑完 —— `over-budget`（节点或时间上限）、`cdp-unavailable`（会话创建失败）、`root-unresolved`（within handle 无法映射到 CDP 后端节点）或 `error` → `verified: false` 并携带对应 `reason`，同时给出截断原因 `shadow-coverage-unverified`。被跳过、失败或超预算的探针一律如实报告自身原因 —— 绝不当作已验证。
 - 探针完整跑完且未发现任何 closed root → `verified: true`。只有此时，消费方才可以把 `truncated: false` 解读为“子树的每个语义节点都在投影中”：使用 `verifyCoverage` 时，`coverage.verified:true` 意味着观察子树中不存在 closed shadow root；投影由可观察语义节点构成（light tree + open root + flattened slot + 被跟踪的 closed root：无 —— closed root 只被检出、从不被穿透）。
 - 不使用 `verifyCoverage` 时，观察携带 `coverage: { verified: false, reason: 'skipped', closedShadowRoots: 0, probedNodes: 0 }`，且**不**增加任何截断原因：普通轮询在成本与 `truncated` 语义上完全不变。`verifyCoverage` 只用于终态“不存在”证明路径，绝不在 settle 轮询中使用。
+
+## 移动设备档案（v10）
+
+会话可以在桌面身份之外运行模拟的移动身份。身份由**设备档案**描述：视口、设备像素比、User-Agent、`isMobile`、`hasTouch`，以及竖屏/横屏配对。档案由 Operator 声明，Agent 只能按名称选择。
+
+```yaml
+- id: dsh-browser
+  name: '@zseven-w/dsh-browser'
+  config:
+    allowedOrigins:
+      - https://staging.example.com
+    defaultDevice: Pixel 7          # 可选；缺省为内置桌面档案
+    defaultOrientation: portrait    # 可选
+    devices:                        # 可选；按名称替换或扩展内置目录
+      Pixel 7:
+        viewport: { width: 412, height: 915 }
+        deviceScaleFactor: 2.625
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36'
+        isMobile: true
+        hasTouch: true
+      QA tablet:
+        viewport: { width: 834, height: 1112 }
+        deviceScaleFactor: 2
+        userAgent: 'Mozilla/5.0 (iPad; CPU OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1'
+        isMobile: true
+        hasTouch: true
+```
+
+内置目录是保持不变的 `desktop` 身份（1280×800、不覆盖 User-Agent、无移动标记），加上覆盖常用宽度的五个真实注册表设备 —— `Galaxy S9+`（320）、`Galaxy S24`（360）、`iPhone 13 Mini`（375）、`Pixel 7`（412）、`iPad Mini`（768）。这些名称由测试套件钉在已安装的 `playwright-core` 注册表上：Playwright 升级若改名或移除设备，测试会明确失败，而不是悄悄改变档案含义。Operator 条目与内置同名即替换，新名称则扩展目录。配置在插件挂载前完成校验：未知字段、损坏的档案、或不在目录中的 `defaultDevice` 都会拒绝加载。
+
+一次会话只运行**一个**设备：`browser_session_start` 接收 `device`（目录名称）与 `orientation`（默认 `portrait`，或 `landscape`）。未知设备名以 `DEVICE_UNKNOWN` 拒绝启动，并在消息中列出可用档案 —— 绝不静默回退到桌面。要覆盖三个设备，就执行三轮 start/stop；每轮各有自己的临时用户目录，因此“设备”之间不会泄漏 Cookie 或存储状态。
+
+支持 `hasTouch` 的档案上，`tap` 是真实触摸输入：监听 `touchstart` 或 `pointerdown` 的界面收到的是手指输入，而不是合成的鼠标点击；在没有触摸支持的档案上，`tap` 以 `TAP_UNAVAILABLE` 拒绝且不派发任何输入。滑动与双指缩放未实现。
+
+`browser_visual` 暴露驱动的 `visualObserve` 捕获用于布局评审：返回 PNG 绝对路径、sha256 与字节数、像素尺寸与缩放系数、质量分类（`usable`、`transparent`、`mostly-transparent`、`near-black`、`near-white`、`near-uniform`），以及被观察节点的像素几何 —— 那是几何框，不是绘制在图上的覆盖层。图像不会随工具结果返回（插件工具只返回文本），请用图像查看器打开报告的文件。像素比大于 1 的档案每个 CSS 像素会渲染更多 PNG 像素；捕获预算依然生效。文件位于会话的临时用户目录内，`stop` 时随之删除。
+
+两条诚实边界。模拟不是真实设备：它复现页面的视口、像素比、触摸与 User-Agent 分支，但不能证明物理手机上的渲染；iOS 档案运行在 Chromium 上，因此不能复现 Safari 引擎行为。横屏是会话属性 —— 注册表提供该设备的横屏身份时用它自己的尺寸，否则交换竖屏尺寸 —— 而不是会话中途的旋转。
 
 ## Operator 导航白名单
 
@@ -150,12 +188,12 @@ pnpm run smoke:pack
 ```ts
 import {
   BROWSER_DRIVER_SERVICE, // "zsevenBrowserDriver"
-  BROWSER_DRIVER_CONTRACT_VERSION, // 9
+  BROWSER_DRIVER_CONTRACT_VERSION, // 10
   type ZSevenBrowserDriver,
 } from '@zseven-w/dsh-browser/driver'
 ```
 
-服务会声明 `kind: "browser"` 和 `contractVersion: 9`（v9：每个节点都带 `parentRef` —— 最近被输出的 composed 祖先；限定 `scope` 携带新的 `rootRef`，即使根被门控排除仍保持绑定；`observe({ anchorLastAction: true })` 返回最后动作元素的身份锚点，否则以 `ANCHOR_UNAVAILABLE` 拒绝；已派发动作会保留被消费限定观察的 scope 根，因此 `observe({ within: scope.rootRef })` 或 `within: 'last-scope'` 会在下一次观察之前持续重新限定到该根，保留消失后以 `SCOPE_UNAVAILABLE` 拒绝；遍历遵循 flattened slot 指派，无法解析时标记 `slot-unresolved`；观察报告 `hiddenMatches`/`hiddenMatchesPartial`；Phase C 新增 `observe({ verifyCoverage: true })` —— 有界 CDP closed-shadow-root 探针，其每次观察的 `coverage` 证据是把 `truncated:false` 解读为完整投影的唯一依据。v8：`observe` 支持可选的 `within` ref，将投影限定到某个元素的子树并使用子树相对预算，每次观察都会报告 `scope`；v7 新增了 `bindable` 节点标记，且每个节点都带 `nameSource`（作者书写名称为 `label`，后代文本聚合为 `content`）：内容命名的容器角色在 `within`/保留 scope 根身份校验中排除 `name`，聚合名称变化以 `scope.nameChanged` 信息性报告，见 `BrowserSemanticNode`）。`visualObserve` 方法只捕获有界 PNG 与 Set-of-Mark 标签（像素 + 框），不做任何理解、OCR 或差异对比。上层插件应通过 Cordis `ctx.inject([BROWSER_DRIVER_SERVICE], ...)` 获取，不应导入 Manager 内部实现，也不能跨 Agent 复用模型 Ref。`disposeScope(ownerId)` 会同时等待迟到的启动并关闭已运行 Session；插件通过结构化 `agent/disposed` 生命周期钩子调用它。
+服务会声明 `kind: "browser"` 和 `contractVersion: 10`（v10：会话可指定 Operator 声明的设备档案与朝向，`BrowserSessionInfo.device` 回报实际应用的身份，`tap` 加入动作类型 —— v9 的全部保证不变。v9：每个节点都带 `parentRef` —— 最近被输出的 composed 祖先；限定 `scope` 携带新的 `rootRef`，即使根被门控排除仍保持绑定；`observe({ anchorLastAction: true })` 返回最后动作元素的身份锚点，否则以 `ANCHOR_UNAVAILABLE` 拒绝；已派发动作会保留被消费限定观察的 scope 根，因此 `observe({ within: scope.rootRef })` 或 `within: 'last-scope'` 会在下一次观察之前持续重新限定到该根，保留消失后以 `SCOPE_UNAVAILABLE` 拒绝；遍历遵循 flattened slot 指派，无法解析时标记 `slot-unresolved`；观察报告 `hiddenMatches`/`hiddenMatchesPartial`；Phase C 新增 `observe({ verifyCoverage: true })` —— 有界 CDP closed-shadow-root 探针，其每次观察的 `coverage` 证据是把 `truncated:false` 解读为完整投影的唯一依据。v8：`observe` 支持可选的 `within` ref，将投影限定到某个元素的子树并使用子树相对预算，每次观察都会报告 `scope`；v7 新增了 `bindable` 节点标记，且每个节点都带 `nameSource`（作者书写名称为 `label`，后代文本聚合为 `content`）：内容命名的容器角色在 `within`/保留 scope 根身份校验中排除 `name`，聚合名称变化以 `scope.nameChanged` 信息性报告，见 `BrowserSemanticNode`）。`visualObserve` 方法只捕获有界 PNG 与 Set-of-Mark 标签（像素 + 框），不做任何理解、OCR 或差异对比。上层插件应通过 Cordis `ctx.inject([BROWSER_DRIVER_SERVICE], ...)` 获取，不应导入 Manager 内部实现，也不能跨 Agent 复用模型 Ref。`disposeScope(ownerId)` 会同时等待迟到的启动并关闭已运行 Session；插件通过结构化 `agent/disposed` 生命周期钩子调用它。
 
 ## 已验证范围与限制
 
@@ -165,7 +203,8 @@ import {
 
 - 仅支持 Chromium 系浏览器，未实现 Firefox / WebKit。
 - 当前是主文档语义 DOM 投影。所有 `<iframe>` / `<frame>` 内容（包括同源）暂不在范围内：观察会设置 `truncated` 并给出原因 `iframe-not-traversed`。closed shadow root 渲染的内容 —— 包括指派进其中 slot 的元素 —— 只被检出、从不被穿透：使用 `verifyCoverage` 时，有界 CDP 探针以 `closed-shadow-root` 标记此类根（见“已验证边界”一节）；不使用它时，投影只覆盖可观察语义节点，且不对 closed root 作任何断言。
-- `visualObserve` 只做捕获（像素 + Set-of-Mark 标签）；视觉理解由 DSH Harness 的视觉模型完成。
+- `visualObserve` 与 `browser_visual` 只做捕获（像素、质量指标、Set-of-Mark 几何）；视觉理解由 DSH Harness 的视觉模型完成。
+- 移动支持是模拟：真实设备、原生应用与设备云不在范围内；iOS 档案运行在 Chromium 上；滑动与双指缩放未实现。
 - 驱动不会接管现有浏览器 Profile、浏览器扩展或已登录 Tab。登录态只能通过显式授权的 `storageState` 选项预加载（见导航策略一节）；注入的 Cookie 按 host 作用域发送，会到达该 host 的所有端口与协议。
 - 已验收路径是 Headless；Headful 参数存在，但尚未获得同等集成覆盖。
 - 确定性风险匹配只是拒绝层，不是完整的用户审批系统；上层 QA 工作流仍需自己的授权策略。
@@ -174,7 +213,7 @@ import {
 
 - [English](README.md) — 本指南的英文版本。
 - [Driver Contract](#driver-contract) 与 [TypeScript 定义](src/driver-contract.ts) — 面向编排消费方的集成接口。
-- [限定范围观察](#限定范围观察v8)、[身份与祖先链](#身份与祖先链v9)及[已验证边界](#已验证边界v9-phase-c) — 引用生命周期与“不存在”证明的语义。
+- [限定范围观察](#限定范围观察v8)、[身份与祖先链](#身份与祖先链v9)、[已验证边界](#已验证边界v9-phase-c)及[移动设备档案](#移动设备档案v10) — 引用生命周期、“不存在”证明与设备身份语义。
 - [已验证范围与限制](#已验证范围与限制) — 集成门禁的覆盖范围与未覆盖项。
 - [第三方声明](THIRD_PARTY_NOTICES.md)。
 

@@ -1,8 +1,11 @@
 import { BrowserManager, type BrowserManagerOptions } from './manager.js'
+import { normalizeBrowserConfig } from './config.js'
 import { BROWSER_DRIVER_SERVICE, type ZSevenBrowserDriver } from './driver-contract.js'
 import { browserToolList, createBrowserTools, type StructuralToolDefinition } from './tools.js'
 
 export * from './browser-discovery.js'
+export * from './config.js'
+export * from './device-profiles.js'
 export * from './driver-contract.js'
 export * from './manager.js'
 export * from './risk.js'
@@ -34,13 +37,6 @@ export interface StructuralCordisContext {
 export interface MountBrowserOptions {
   manager?: ZSevenBrowserDriver
   managerOptions?: BrowserManagerOptions
-}
-
-export interface DshBrowserConfig {
-  /** Exact navigation origins owned by the operator. Undefined is unrestricted; [] denies all web navigation. */
-  allowedOrigins?: string[]
-  /** Defaults to 15 minutes. Zero disables idle cleanup. */
-  idleTimeoutMs?: number
 }
 
 /** Mount with dependency injection so the real Cordis lifecycle is unit-testable. */
@@ -75,11 +71,21 @@ export function mountBrowser(ctx: StructuralCordisContext, options: MountBrowser
   }
 }
 
-export function apply(ctx: StructuralCordisContext, config: DshBrowserConfig = {}): () => Promise<void> {
+/**
+ * Plugin entry point. The operator configuration is validated fail-closed
+ * before anything is mounted: a broken device profile, an unknown
+ * `defaultDevice`, or a misspelled field refuses to load the plugin instead of
+ * producing a session whose identity nobody verified.
+ */
+export function apply(ctx: StructuralCordisContext, config: unknown = {}): () => Promise<void> {
+  const normalized = normalizeBrowserConfig(config)
   return mountBrowser(ctx, {
     managerOptions: {
-      ...(config.allowedOrigins === undefined ? {} : { allowedOrigins: config.allowedOrigins }),
-      ...(config.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: config.idleTimeoutMs }),
+      ...(normalized.allowedOrigins === undefined ? {} : { allowedOrigins: normalized.allowedOrigins }),
+      ...(normalized.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: normalized.idleTimeoutMs }),
+      ...(normalized.defaultDevice === undefined ? {} : { defaultDevice: normalized.defaultDevice }),
+      ...(normalized.defaultOrientation === undefined ? {} : { defaultOrientation: normalized.defaultOrientation }),
+      deviceProfiles: normalized.deviceProfiles,
     },
   })
 }

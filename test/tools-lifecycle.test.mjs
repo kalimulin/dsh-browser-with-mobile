@@ -21,6 +21,7 @@ function fakeDriver(events = []) {
       events.push(`start:${ownerId}`)
       return {
         ownerId, state: 'running', headless: true,
+        device: { name: 'desktop', orientation: 'portrait', viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, isMobile: false, hasTouch: false },
         browser: { channel: 'chrome', version: 'fixture' }, page,
         isolation: 'ephemeral-user-data',
         navigationPolicy: { mode: 'allowlist', allowedOrigins: [] },
@@ -51,6 +52,26 @@ function fakeDriver(events = []) {
         limits: { console: 50, network: 50 }, dropped: { console: 0, network: 0 },
       }
     },
+    async visualObserve(ownerId) {
+      events.push(`visual:${ownerId}`)
+      return {
+        ownerId, epoch: 1, observationFingerprint: 'fingerprint',
+        capturedAt: '2026-08-24T00:00:00.000Z', expiresAt: '2026-08-24T00:00:30.000Z',
+        page: { ...page, viewport: { width: 1280, height: 800 } },
+        png: new Uint8Array([1, 2, 3]),
+        capture: {
+          artifact: { format: 'png', byteLength: 3, sha256: 'sha', path: '/tmp/capture.png' },
+          pointFrame: { x: 0, y: 0, width: 1280, height: 800 },
+          pixelWidth: 1280, pixelHeight: 800, scaleX: 1, scaleY: 1, fullPage: false,
+          quality: {
+            classification: 'usable', usable: true, sampleCount: 10, visibleFraction: 1,
+            meanLuminance: 0.5, luminanceVariance: 0.1, luminanceRange: 0.4,
+            darkFraction: 0.1, lightFraction: 0.1, distinctColorBuckets: 5,
+          },
+        },
+        marks: [], omitted: [],
+      }
+    },
     async stop(ownerId) { events.push(`stop:${ownerId}`); return { ownerId, stopped: true, reason: 'requested' } },
     async disposeScope(ownerId) { events.push(`scope:dispose:${ownerId}`) },
     async dispose() { events.push('manager:dispose') },
@@ -58,7 +79,7 @@ function fakeDriver(events = []) {
 }
 
 test('raw tools use full JSON Schema, renderer ContentBlocks, and agent-owned identity', async () => {
-  assert.equal(BROWSER_DRIVER_CONTRACT_VERSION, 9)
+  assert.equal(BROWSER_DRIVER_CONTRACT_VERSION, 10)
   const events = []
   const tools = browserToolList(createBrowserTools(fakeDriver(events)))
   assert.deepEqual(tools.map((tool) => tool.name), BROWSER_TOOL_NAMES)
@@ -79,7 +100,7 @@ test('raw tools use full JSON Schema, renderer ContentBlocks, and agent-owned id
   await assert.rejects(tools[0].execute({}, {}), /exec\.agent\.id/)
 })
 
-test('Cordis mount provides driver, registers five tools, and unloads consumers before manager', async () => {
+test('Cordis mount provides driver, registers six tools, and unloads consumers before manager', async () => {
   const events = []
   const registered = []
   let provided
@@ -173,6 +194,7 @@ test('installed DSH ToolRuntime registers and executes every definition through 
     ['browser_session_start', {}],
     ['browser_observe', {}],
     ['browser_act', { action: 'navigate', url: 'about:blank' }],
+    ['browser_visual', {}],
     ['browser_evidence', {}],
     ['browser_session_stop', {}],
   ]
@@ -191,7 +213,43 @@ test('installed DSH ToolRuntime registers and executes every definition through 
   }
 })
 
-test('browser_act maps scroll, select, and hover arguments to driver actions', async () => {
+test('browser_visual drops the PNG bytes and keeps the path, digest, and geometry', async () => {
+  const driver = {
+    kind: 'browser',
+    contractVersion: BROWSER_DRIVER_CONTRACT_VERSION,
+    async visualObserve(ownerId, request) {
+      assert.deepEqual(request, { fullPage: true, maxMarks: 5 })
+      return {
+        ownerId, epoch: 2, observationFingerprint: 'fp',
+        capturedAt: '2026-08-24T00:00:00.000Z', expiresAt: '2026-08-24T00:00:30.000Z',
+        page: { url: 'https://example.test/', title: 't', viewport: { width: 412, height: 839 } },
+        png: new Uint8Array([1, 2, 3]),
+        capture: {
+          artifact: { format: 'png', byteLength: 3, sha256: 'sha', path: '/tmp/capture.png' },
+          pointFrame: { x: 0, y: 0, width: 412, height: 839 },
+          pixelWidth: 1081, pixelHeight: 2202, scaleX: 2.625, scaleY: 2.625, fullPage: true,
+          quality: {
+            classification: 'usable', usable: true, sampleCount: 1, visibleFraction: 1,
+            meanLuminance: 0.5, luminanceVariance: 0.1, luminanceRange: 0.4,
+            darkFraction: 0, lightFraction: 0, distinctColorBuckets: 3,
+          },
+        },
+        marks: [{ number: 1, ref: 'br_a', sourceIndex: 0, nativePixelFrame: { x: 1, y: 2, width: 3, height: 4 } }],
+        omitted: [{ ref: 'br_b', sourceIndex: 1, reason: 'off-viewport' }],
+      }
+    },
+  }
+  const tools = createBrowserTools(driver)
+  const value = await tools.browserVisual.execute({ full_page: true, max_marks: 5 }, { agent: { id: 'agent-a' } })
+  assert.equal('png' in value, false, 'the PNG bytes must not ride a text-only tool result')
+  assert.equal(value.capture.artifact.path, '/tmp/capture.png')
+  assert.equal(value.capture.artifact.sha256, 'sha')
+  assert.equal(value.capture.pixelWidth, 1081)
+  assert.equal(value.marks[0].nativePixelFrame.width, 3)
+  assert.equal(value.omitted[0].reason, 'off-viewport')
+})
+
+test('browser_act maps scroll, select, hover, and tap arguments to driver actions', async () => {
   const captured = []
   const driver = {
     kind: 'browser',
@@ -211,15 +269,18 @@ test('browser_act maps scroll, select, and hover arguments to driver actions', a
   await tools.browserAct.execute({ action: 'scroll', direction: 'up', amount: 120 }, { agent: { id: 'a' } })
   await tools.browserAct.execute({ action: 'select', ref: 'br_s', option: 'Blue' }, { agent: { id: 'a' } })
   await tools.browserAct.execute({ action: 'hover', ref: 'br_h' }, { agent: { id: 'a' } })
+  await tools.browserAct.execute({ action: 'tap', ref: 'br_t' }, { agent: { id: 'a' } })
   assert.deepEqual(captured, [
     { kind: 'scroll', ref: 'br_x' },
     { kind: 'scroll', direction: 'down', amount: 'page' },
     { kind: 'scroll', direction: 'up', amount: 120 },
     { kind: 'select', ref: 'br_s', option: 'Blue' },
     { kind: 'hover', ref: 'br_h' },
+    { kind: 'tap', ref: 'br_t' },
   ])
   await assert.rejects(tools.browserAct.execute({ action: 'scroll' }, { agent: { id: 'a' } }), /scroll requires ref or direction/)
   await assert.rejects(tools.browserAct.execute({ action: 'select', ref: 'br_s' }, { agent: { id: 'a' } }), /select requires ref and option/)
   await assert.rejects(tools.browserAct.execute({ action: 'hover' }, { agent: { id: 'a' } }), /hover requires ref/)
+  await assert.rejects(tools.browserAct.execute({ action: 'tap' }, { agent: { id: 'a' } }), /tap requires ref/)
 })
 
